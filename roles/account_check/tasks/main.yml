@@ -1,0 +1,389 @@
+- name: Account Check | Placeholder
+  debug:
+    msg: "Account check role loaded successfully"
+
+# U-01: root 원격 접속 제한 (PermitRootLogin)
+# U-01 | Determine sshd_config path
+- name: U-01 | Find sshd_config candidates
+  stat:
+    path: "{{ item }}"
+  loop:
+    - /etc/ssh/sshd_config
+    - /opt/ssh/etc/sshd_config
+  register: u01_sshd_cfg_stats
+  changed_when: false
+
+- name: U-01 | Set sshd_config path
+  set_fact:
+    u01_sshd_config_path: "{{ (u01_sshd_cfg_stats.results | selectattr('stat.exists','equalto',true) | map(attribute='stat.path') | list | first) | default('') }}"
+  changed_when: false
+
+# U-01 | Audit
+- name: U-01 | Read PermitRootLogin from sshd_config
+  shell: |
+    if [ -n "{{ u01_sshd_config_path }}" ]; then
+      awk 'BEGIN{IGNORECASE=1} $1=="PermitRootLogin"{val=$2} END{if(val=="") print "NOT_SET"; else print val}' "{{ u01_sshd_config_path }}"
+    else
+      echo "NO_SSHD_CONFIG"
+    fi
+  register: u01_permit
+  changed_when: false
+  failed_when: false
+
+- name: U-01 | Print result (PASS/FAIL/INFO)
+  debug:
+    msg: "U-01 PermitRootLogin={{ u01_permit.stdout | trim }} => {{ 'PASS' if (u01_permit.stdout | trim | lower == 'no') else ('INFO' if (u01_permit.stdout | trim == 'NO_SSHD_CONFIG') else 'FAIL') }}"
+
+# U-01 | Remediate
+- name: U-01 | Remediate | Enforce PermitRootLogin No
+  lineinfile:
+    path: "{{ u01_sshd_config_path }}"
+    regexp: '^\s*PermitRootLogin\s+'
+    line: 'PermitRootLogin No'
+    insertafter: EOF
+  when: remediate | default(false) | bool and u01_sshd_config_path != ''
+
+- name: U-01 | Remediate | Validate sshd config
+  command: sshd -t
+  changed_when: false
+  failed_when: false
+  when: remediate | default(false) | bool
+
+- name: U-01 | Remediate | Restart SSH service (ssh/sshd)
+  service:
+    name: "{{ item }}"
+    state: restarted
+  loop: [ "ssh", "sshd" ]
+  register: u01_restart
+  failed_when: false
+  when: remediate | default(false) | bool
+
+- name: U-01 | Telnet | Check /etc/pam.d/login exists
+  stat:
+    path: /etc/pam.d/login
+  register: u01_pam_login_stat
+  changed_when: false
+
+- name: U-01 | Telnet | Check /etc/securetty exists
+  stat:
+    path: /etc/securetty
+  register: u01_securetty_stat
+  changed_when: false
+
+- name: U-01 | Telnet | Collect pam_securetty line in /etc/pam.d/login (if exists)
+  shell: |
+    if [ -f /etc/pam.d/login ]; then
+      grep -nE '^\s*auth\s+required\s+/lib/security/pam_securetty\.so\s*$' /etc/pam.d/login || true
+    else
+      echo "NO_PAM_LOGIN"
+    fi
+  register: u01_pam_securetty_line
+  changed_when: false
+  failed_when: false
+
+- name: U-01 | Telnet | Collect pts lines in /etc/securetty (if exists)
+  shell: |
+    if [ -f /etc/securetty ]; then
+      grep -nE '^\s*pts/' /etc/securetty || true
+    else
+      echo "NO_SECURETTY"
+    fi
+  register: u01_securetty_pts_lines
+  changed_when: false
+  failed_when: false
+
+- name: U-01 | Telnet | Detect telnet active (port 23 listening)
+  shell: |
+    (ss -lntp 2>/dev/null || netstat -lntp 2>/dev/null || true) | grep -qE '[:.]23\s' && echo "LISTEN" || echo "NOT_LISTEN"
+  register: u01_telnet_listen
+  changed_when: false
+  failed_when: false
+
+- name: U-01 | Telnet | Detect telnet server package (telnetd/xinetd/inetd)
+  shell: |
+    if command -v dpkg >/dev/null 2>&1; then
+      dpkg -l 2>/dev/null | grep -E '(^ii\s+(telnetd|xinetd|openbsd-inetd|inetutils-inetd)\b)' || true
+    elif command -v rpm >/dev/null 2>&1; then
+      rpm -qa | grep -E '^(telnet-server|xinetd|inetd|openbsd-inetd|inetutils-inetd)' || true
+    else
+      echo "PKG_CHECK_UNAVAILABLE"
+    fi
+  register: u01_telnet_pkg
+  changed_when: false
+  failed_when: false
+
+- name: U-01 | Telnet | Set flags (active/pkg)
+  set_fact:
+    u01_telnet_active: "{{ (u01_telnet_listen.stdout | trim) == 'LISTEN' }}"
+    u01_telnet_pkg_present: "{{ (u01_telnet_pkg.stdout | default('') | trim) not in ['', 'PKG_CHECK_UNAVAILABLE'] }}"
+  changed_when: false
+
+- name: U-01 | Telnet | Set applicability
+  set_fact:
+    u01_telnet_applicable: "{{ u01_telnet_active or u01_telnet_pkg_present }}"
+  changed_when: false
+
+
+- name: U-01 | Telnet | Compute checks (pam/securetty)
+  set_fact:
+    u01_telnet_pam_ok: "{{ (u01_pam_securetty_line.stdout | default('') ) is search('pam_securetty\\.so') }}"
+    u01_telnet_pts_exist: >-
+      {{
+        (u01_securetty_pts_lines.stdout | default('') | trim) != '' and
+        (u01_securetty_pts_lines.stdout | default('') | trim) != 'NO_SECURETTY'
+      }}
+    u01_telnet_securetty_ok: "{{ (not u01_securetty_stat.stat.exists) or (not u01_telnet_pts_exist) }}"
+  changed_when: false
+
+- name: U-01 | Telnet | Decide PASS/FAIL/INFO (policy presence)
+  set_fact:
+    u01_telnet_result: >-
+      {{
+        'PASS' if (u01_telnet_applicable and (u01_telnet_pam_ok and u01_telnet_securetty_ok))
+        else
+        (
+          'FAIL' if u01_telnet_applicable
+          else 'INFO'
+        )
+      }}
+  changed_when: false
+
+- name: U-01 | Telnet | Print result + evidence
+  debug:
+    msg: |
+      U-01 Telnet Applicability:
+        - port23_listen: {{ u01_telnet_active }}
+        - telnet_pkg_present: {{ u01_telnet_pkg_present }}
+        - applicable: {{ u01_telnet_applicable }}
+
+      U-01 Telnet Evidence:
+        - /etc/pam.d/login securetty line:
+      {{ u01_pam_securetty_line.stdout | default('') }}
+
+        - /etc/securetty pts lines:
+      {{ u01_securetty_pts_lines.stdout | default('') }}
+
+      U-01 Telnet Checks:
+        - pam_securetty_present: {{ u01_telnet_pam_ok }}
+        - securetty_pts_removed_or_not_applicable: {{ u01_telnet_securetty_ok }}
+
+      U-01 Telnet Result => {{ u01_telnet_result }}
+
+
+- name: U-01 | Telnet | Remediate | Ensure pam_securetty in /etc/pam.d/login
+  lineinfile:
+    path: /etc/pam.d/login
+    line: 'auth required /lib/security/pam_securetty.so'
+    state: present
+    insertafter: EOF
+    create: false
+  when: remediate | default(false) | bool and u01_pam_login_stat.stat.exists
+
+- name: U-01 | Telnet | Remediate | Remove pts/* lines from /etc/securetty (if exists)
+  lineinfile:
+    path: /etc/securetty
+    regexp: '^\s*pts/.*$'
+    state: absent
+  when: remediate | default(false) | bool and u01_securetty_stat.stat.exists
+
+
+# U-02: 비밀번호 관리정책 설정 (PASS/FAIL)
+# 기준(요약):
+# - 복잡도: 최소 8자 + (영문/숫자/특수문자) => pwquality(minlen + credit류) 또는 PAM inline 옵션
+# - aging: 최소 1일, 최대 90일
+# - history: 최근 비밀번호 4회 이상 기억 (pam_pwhistory 또는 pam_unix remember)
+
+- name: U-02 | Collect PAM common-password line (pwquality/cracklib/pwhistory/remember)
+  shell: |
+    if [ -f /etc/pam.d/common-password ]; then
+      egrep -n 'pam_pwquality\.so|pam_cracklib\.so|pam_pwhistory\.so|pam_unix\.so' /etc/pam.d/common-password || true
+    else
+      echo "NO_COMMON_PASSWORD"
+    fi
+  register: u02_pam_lines
+  changed_when: false
+  failed_when: false
+
+- name: U-02 | Collect pwquality.conf (if exists)
+  shell: |
+    if [ -f /etc/security/pwquality.conf ]; then
+      egrep -i '^(minlen|dcredit|ucredit|lcredit|ocredit|difok|retry)\b' /etc/security/pwquality.conf | sed 's/[[:space:]]*#.*$//' | sed '/^$/d' || true
+    else
+      echo "NO_PWQUALITY_CONF"
+    fi
+  register: u02_pwq_conf
+  changed_when: false
+  failed_when: false
+
+- name: U-02 | Collect effective login.defs (PASS_* last value)
+  shell: |
+    if [ -f /etc/login.defs ]; then
+      awk '
+        $1=="PASS_MIN_DAYS"{min=$2}
+        $1=="PASS_MAX_DAYS"{max=$2}
+        $1=="PASS_MIN_LEN"{len=$2}
+        END{
+          if(min=="")min=0;
+          if(max=="")max=0;
+          if(len=="")len=0;
+          print "PASS_MIN_DAYS="min;
+          print "PASS_MAX_DAYS="max;
+          print "PASS_MIN_LEN="len;
+        }' /etc/login.defs
+    else
+      echo "NO_LOGIN_DEFS"
+    fi
+  register: u02_login_defs
+  changed_when: false
+  failed_when: false
+
+- name: U-02 | Extract relevant lines (pwquality / pam_unix)
+  set_fact:
+    u02_pwquality_line: >-
+      {{
+        ((u02_pam_lines.stdout_lines | default([]))
+          | select('search','pam_pwquality\\.so')
+          | list
+          | last) | default('')
+      }}
+    u02_pam_unix_line: >-
+      {{
+        ((u02_pam_lines.stdout_lines | default([]))
+          | select('search','pam_unix\\.so')
+          | list
+          | last) | default('')
+      }}
+  changed_when: false
+
+- name: U-02 | Parse numeric values (group-free, ansible-2.10 safe)
+  set_fact:
+    u02_minlen: >-
+      {{
+        (
+          (u02_pam_lines.stdout | default(''))
+          | regex_findall('minlen=[0-9]+')
+          | last
+          | default('minlen=0')
+        )
+        | regex_replace('^minlen=', '')
+        | int
+      }}
+
+    u02_remember: >-
+      {{
+        (
+          (u02_pam_lines.stdout | default(''))
+          | regex_findall('remember=[0-9]+')
+          | last
+          | default('remember=0')
+        )
+        | regex_replace('^remember=', '')
+        | int
+      }}
+
+    u02_pass_min: >-
+      {{
+        (
+          (u02_login_defs.stdout | default(''))
+          | regex_findall('PASS_MIN_DAYS=[0-9]+')
+          | last
+          | default('PASS_MIN_DAYS=0')
+        )
+        | regex_replace('^PASS_MIN_DAYS=', '')
+        | int
+      }}
+
+    u02_pass_max: >-
+      {{
+        (
+          (u02_login_defs.stdout | default(''))
+          | regex_findall('PASS_MAX_DAYS=[0-9]+')
+          | last
+          | default('PASS_MAX_DAYS=0')
+        )
+        | regex_replace('^PASS_MAX_DAYS=', '')
+        | int
+      }}
+
+    u02_pass_len: >-
+      {{
+        (
+          (u02_login_defs.stdout | default(''))
+          | regex_findall('PASS_MIN_LEN=[0-9]+')
+          | last
+          | default('PASS_MIN_LEN=0')
+        )
+        | regex_replace('^PASS_MIN_LEN=', '')
+        | int
+      }}
+  changed_when: false
+
+
+- name: U-02 | Evaluate policy (8/1/90/4)
+  set_fact:
+    u02_complexity_ok: "{{ (u02_minlen | int >= 8) or (u02_pass_len | int >= 8) }}"
+    u02_aging_ok: "{{ (u02_pass_min | int >= 1) and (u02_pass_max | int > 0) and (u02_pass_max | int <= 90) }}"
+    u02_history_ok: "{{ (u02_remember | int >= 4) }}"
+  changed_when: false
+
+
+- name: U-02 | Print result + evidence (numeric)
+  debug:
+    msg: |
+      U-02 Evidence:
+        - /etc/pam.d/common-password:
+      {{ u02_pam_lines.stdout | default('') | indent(6) }}
+        - effective login.defs:
+      {{ u02_login_defs.stdout | default('') | indent(6) }}
+
+      U-02 Parsed values:
+        - minlen:        {{ u02_minlen }}
+        - remember:      {{ u02_remember }}
+        - PASS_MIN_DAYS: {{ u02_pass_min }}
+        - PASS_MAX_DAYS: {{ u02_pass_max }}
+        - PASS_MIN_LEN:  {{ u02_pass_len }}
+
+      U-02 Checks (policy 8/1/90/4):
+        - complexity_ok: {{ u02_complexity_ok }}
+        - aging_ok:      {{ u02_aging_ok }}
+        - history_ok:    {{ u02_history_ok }}
+
+      U-02 Result => {{
+        'PASS' if (u02_complexity_ok and u02_aging_ok and u02_history_ok) else 'FAIL'
+      }}
+
+# U-02 Remediation (Ubuntu): install pwquality + enforce baseline policy
+- name: U-02 | Remediate | Install libpam-pwquality
+  apt:
+    name: libpam-pwquality
+    state: present
+    update_cache: yes
+  when: remediate | default(false) | bool
+
+- name: U-02 | Remediate | Ensure pam_pwquality in common-password
+  lineinfile:
+    path: /etc/pam.d/common-password
+    regexp: '^\s*password\s+requisite\s+pam_pwquality\.so'
+    line: 'password requisite pam_pwquality.so retry=3 minlen=8 ucredit=-1 lcredit=-1 dcredit=-1 ocredit=-1'
+    insertbefore: '^\s*password\s+\[success=.*\]\s+pam_unix\.so'
+    create: no
+    backrefs: no
+  when: remediate | default(false) | bool
+
+- name: U-02 | Remediate | Ensure password history remember=4
+  lineinfile:
+    path: /etc/pam.d/common-password
+    regexp: '^\s*password\s+\[success=.*\]\s+pam_unix\.so'
+    line: 'password [success=1 default=ignore] pam_unix.so obscure yescrypt remember=4'
+    backrefs: no
+  when: remediate | default(false) | bool
+
+- name: U-02 | Remediate | Set PASS_* in login.defs (aging)
+  blockinfile:
+    path: /etc/login.defs
+    marker: "# {mark} ANSIBLE U-02 PASSWORD POLICY"
+    block: |
+      PASS_MIN_DAYS   1
+      PASS_MAX_DAYS   90
+      PASS_MIN_LEN    8
+  when: remediate | default(false) | bool

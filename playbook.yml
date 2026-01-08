@@ -1,0 +1,12 @@
+- name: Linux Security Pre-Check Automation
+  hosts: linux_servers
+  become: yes
+  gather_facts: yes
+  vars:
+    remediate: false
+  roles:
+    - account_check
+    - file_check
+    - service_check
+    - patch_check
+    - log_check
